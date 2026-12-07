@@ -6,6 +6,7 @@ Supported Protocols:
 * UDP (Multicast)
 * HTTP TS
 * HLS
+* RTMP
 * FFmpeg Integration: ability to use `ffmpeg` as an input stream source (enabling pre-transcoding, file streaming, or device capture).
 
 PSI/SI Analysis & Processing:
