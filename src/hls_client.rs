@@ -1,16 +1,17 @@
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Error, Result};
 use bytes::{Bytes, BytesMut};
 use m3u8_rs::Playlist;
 use reqwest::Client;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
+use tracing::error;
 use url::Url;
 use crate::misc;
 
@@ -20,6 +21,7 @@ const FETCH_PLAYLIST_TIMEOUT_SEC: u64 = 3;
 const FETCH_SEGMENT_TIMEOUT_SEC: u64 = 5;
 const FETCH_SEGMENT_TIME_SEC: u64 = 5;
 const MAX_ERROR_COUNT: usize = 3;
+const SEGMENT_QUEUE_CAPACITY: usize = 3;
 
 pub struct ChunkQueue {
     queue: VecDeque<u64>,
@@ -56,14 +58,15 @@ impl ChunkQueue {
 
 pub struct HlsClient {
     http_client: Client,
-    master_url: Option<Url>,
+    master_url: Url,
     media_playlist_url: Option<Url>,
     bitrate: u64,
     segments_count: usize,
 }
 
 impl HlsClient {
-    pub fn new() -> Result<Self> {
+    pub fn new(url: &str) -> Result<Self> {
+        let master_url = Url::parse(url).map_err(|e| anyhow!(e.to_string()))?;
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::limited(5))
             .connect_timeout(Duration::from_secs(CONNECTIONS_TIMEOUT_SEC))
@@ -71,7 +74,7 @@ impl HlsClient {
             .build()?;
         Ok(Self {
             http_client,
-            master_url: None,
+            master_url,
             media_playlist_url: None,
             bitrate: 0,
             segments_count: 0,
@@ -80,54 +83,46 @@ impl HlsClient {
 
     pub async fn get(
         &self,
-        url: &str,
         cancel: CancellationToken,
     ) -> Result<(mpsc::Receiver<Bytes>, JoinHandle<()>)> {
-        let master_url = Url::parse(url).map_err(|e| anyhow!(e.to_string()))?;
         let (tx, rx) = mpsc::channel(32);
         let mut downloaded_chunks = ChunkQueue::new(MAX_SEGMENTS_COUNT);
         let http_client = self.http_client.clone();
-        let chunks: Arc<RwLock<VecDeque<(f32, BytesMut)>>> = Arc::new(RwLock::new(VecDeque::new()));
-
-        let chunks_out = Arc::clone(&chunks);
+        let (chunks_tx, mut chunks_rx) = mpsc::channel(SEGMENT_QUEUE_CAPACITY);
         let cancel_out = cancel.clone();
         tokio::spawn(async move {
             loop {
-                let chunks = {
-                    let mut guard = chunks_out.write().await;
-                    guard.pop_front()
+                let Some((duration, mut chunk)): Option<(f32, BytesMut)> = chunks_rx.recv().await else {
+                    break;
                 };
 
-
-                if let Some((duration, mut chunk)) = chunks {
-                    let time_ns: u64 = (1_000_000_000.00 * duration as f64 * 1316.00 as f64 / chunk.len() as f64) as u64; // nanoseconds
-                    let mut timer = tokio::time::interval(Duration::from_nanos(time_ns));
-                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = cancel_out.cancelled() => break,
-                            _ = tx.closed() => break,
-                            _ = timer.tick() => {
-                                if chunk.is_empty() {
-                                    break;
-                                }
-                                let data_len = chunk.len().min(1316);
-                                let data = chunk.split_to(data_len).freeze();
-                                if let Err(_) = tx.send(data).await {
-                                    break;
-                                };
+                let time_ns: u64 = (1_000_000_000.00 * duration as f64 * 1316.00f64 / chunk.len() as f64) as u64; // nanoseconds
+                let mut timer = tokio::time::interval(Duration::from_nanos(time_ns));
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_out.cancelled() => return Err(anyhow!("Cancelled")),
+                        _ = tx.closed() => return Err(anyhow!("Channel closed")),
+                        _ = timer.tick() => {
+                            if chunk.is_empty() {
+                                break;
                             }
+                            let data_len = chunk.len().min(1316);
+                            let data = chunk.split_to(data_len).freeze();
+                            match tx.try_send(data) {
+                                Err(TrySendError::Closed(e)) => return Err(anyhow!("Send error: channel closed")),
+                                Err(TrySendError::Full(e)) => {},
+                                _ => {}
+                            };
                         }
                     }
-                } else {
-                    if misc::wait_interval(&cancel_out, 0.1).await.is_err() {
-                        break;
-                    }
-                };
-            };
+                }
+            }
+            Ok(())
         });
 
+        let master_url = self.master_url.clone();
         let handle = tokio::spawn(async move {
             let body = tokio::select! {
                 biased;
@@ -195,8 +190,8 @@ impl HlsClient {
                 };
 
                 if is_first_fetch {
-                    if segments_uris.len() > 3 {
-                        let drain_start = segments_uris.len() - 3;
+                    if segments_uris.len() > SEGMENT_QUEUE_CAPACITY {
+                        let drain_start = segments_uris.len() - SEGMENT_QUEUE_CAPACITY;
                         let skipped_chunks: Vec<(String, f32)> =
                             segments_uris.drain(0..drain_start).collect();
                         for (skipped_uri, _chunk_duration) in skipped_chunks {
@@ -261,14 +256,17 @@ impl HlsClient {
                     {
                         Ok(Ok(_)) => {
                             if !chunk_data.is_empty() {
-                                {
-                                    let mut guard = chunks.write().await;
-                                    guard.push_back((chunk_duration, chunk_data));
-                                };
-
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return,
+                                    r = chunks_tx.send((chunk_duration, chunk_data)) => match r {
+                                        Err(_) => break 'segments,
+                                        _ => {}
+                                    },
+                                }
                                 error_segment_count = 0;
 
-                                let sleep_secs = if chunks.read().await.len() > 1 {
+                                let sleep_secs = if SEGMENT_QUEUE_CAPACITY - chunks_tx.capacity() > 1 {
                                     chunk_duration
                                 } else {
                                     chunk_duration / 2.0

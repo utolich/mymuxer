@@ -131,8 +131,9 @@ async fn server(
                     Ok(chunk) => {
                         if packet_handler.output.proxy {
                             sent_bytes += packet_handler.proxy_packet(chunk, |pkt| async {
+                                let bytes = pkt.len();
                                 match tx.send(pkt) {
-                                    Ok(i) => Ok(i),
+                                    Ok(_) => Ok(bytes),
                                     Err(e) => Err(e.into())
                                 }
                             }).await;

@@ -1,5 +1,5 @@
 use crate::mux::PacketHandler;
-use crate::proto::rtp::RtpState;
+use crate::proto::rtp::state::RtpState;
 use crate::workers::{Helper, OutputStats};
 use crate::config;
 use anyhow::Result;
@@ -81,8 +81,9 @@ async fn proxy(
                             let rtp_state = Arc::clone(&rtp_state);
                             async move {
                                 let rtp_pkt = rtp_state.pack(&pkt)?;
+                                let bytes = rtp_pkt.len();
                                 match s.send(&rtp_pkt).await {
-                                    Ok(i) => Ok(i),
+                                    Ok(_) => Ok(bytes),
                                     Err(e) => {
                                         stop.cancel();
                                         Err(e.into())

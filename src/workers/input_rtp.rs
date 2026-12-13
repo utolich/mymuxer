@@ -1,5 +1,5 @@
 use crate::{config, mux};
-use crate::proto::rtp::RtpState;
+use crate::proto::rtp::state::RtpState;
 use crate::workers::{InputStats, Helper};
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
@@ -12,12 +12,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
 const RTP_RECV_BUFFER_BYTES: usize = 5 * 1024 * 1024;
 const READ_CHUNK_SIZE: usize = 12 + 7 * 188;
 const IN_BUFFER_SIZE: usize = 64 * 1024;
+const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn remote(
     tx: broadcast::Sender<Bytes>,
@@ -61,7 +62,8 @@ pub async fn remote(
         match response {
             Ok(res) => {
                 let mut last_chunk_at = Instant::now();
-                let input_timeout = Duration::from_secs(5);
+                let input_timeout = sleep(INPUT_TIMEOUT);
+                tokio::pin!(input_timeout);
                 let mut buffer = [0u8; READ_CHUNK_SIZE];
                 let mut in_buff = BytesMut::with_capacity(IN_BUFFER_SIZE);
                 loop {
@@ -72,9 +74,11 @@ pub async fn remote(
 
                             break 'send;
                         }
-                        res = timeout(input_timeout, res.recv_from(&mut buffer)) => {
+                        res = res.recv_from(&mut buffer) => {
                             match res {
-                                Ok(Ok((n, _address))) => {
+                                Ok((n, _address)) => {
+                                    last_chunk_at = Instant::now();
+                                    input_timeout.as_mut().reset(last_chunk_at + INPUT_TIMEOUT);
                                     let payload = rtp_state.unpack(&buffer[..n])?;
 
                                     let pkt = match &biss {
@@ -89,25 +93,24 @@ pub async fn remote(
                                     if let Some(pkt) = pkt {
                                         sent_bytes += pkt.len();
                                         let _ = tx.send(pkt);
-                                        last_chunk_at = Instant::now();
                                         if dirty {
                                             dirty = false;
                                             helper.cmd_unmark_dirty_now()
                                         }
                                     }
                                 },
-                                Ok(Err(e)) => {
+                                Err(e) => {
                                     dirty = true;
                                     helper.mark_dirty(&format!("Failed to fetch remote data {:?}", e));
                                     break;
                                 },
-                                Err(_) => {
-                                    dirty = true;
-                                    let idle_ms = Instant::now().duration_since(last_chunk_at).as_millis();
-                                    helper.mark_dirty(&format!("Input timeout: no data for {} ms, reconnecting", idle_ms));
-                                    break;
-                                }
                             }
+                        },
+                        _ = &mut input_timeout => {
+                            dirty = true;
+                            let idle_ms = Instant::now().duration_since(last_chunk_at).as_millis();
+                            helper.mark_dirty(&format!("Input timeout: no data for {} ms, reconnecting", idle_ms));
+                            break;
                         },
                         _ = timer_stats.tick() => {
                             let bitrate: u64 = (sent_bytes * 8) as u64;

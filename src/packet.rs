@@ -18,6 +18,18 @@ pub fn null_pkt() -> Bytes {
     Bytes::from_static(&TS_NULL_PACKET)
 }
 
+pub fn pcr_prepare_pkt(pid: u16, continuity_counter: u8) -> [u8; TS_PACKET_SIZE] {
+    let mut packet = [0xFF; TS_PACKET_SIZE];
+    packet[0] = TS_SYNC_BYTE;
+    packet[1] = ((pid >> 8) as u8) & 0x1F;
+    packet[2] = pid as u8;
+    packet[3] = 0x20 | (continuity_counter & 0x0F);
+    packet[4] = 183;
+    packet[5] = 0x10;
+
+    packet
+}
+
 pub fn pkt_pid(pkt: &[u8]) -> u16 {
     ((pkt[1] as u16 & 0x1F) << 8) | pkt[2] as u16
 }

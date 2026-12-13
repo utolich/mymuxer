@@ -13,7 +13,7 @@ const CONFIG_FILE: &str = "config/config.json";
 pub(crate) const DATABASE_FILE: &str = "data/mymuxer.redb";
 pub(crate) const LOG_DIR: &str = "logs";
 pub(crate) const STREAMS_LOG_DIR: &str = "logs/streams";
-pub(crate) const ALLOWED_TASK_TYPES: [&str; 6] = ["udp", "rtp", "http", "ffmpeg", "hls", "unix"];
+pub(crate) const ALLOWED_TASK_TYPES: [&str; 7] = ["udp", "rtp", "http", "ffmpeg", "hls", "unix", "rtmp"];
 pub(crate) const CA_FLAG_UNSCRAMBLED: usize = 1;
 
 #[derive(Debug, Deserialize, Clone)]

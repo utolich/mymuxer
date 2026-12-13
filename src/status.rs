@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::process::Output;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use strum::Display;
 use tokio::process::Command;
 
@@ -68,6 +68,8 @@ pub struct OutputStats {
     pub(crate) in_buffer_len: AtomicU64,
     pub(crate) max_in_buffer_size: AtomicU64,
 
+    pub(crate) sync_pid: AtomicU16,
+
     pub(crate) bitrate: AtomicU64,
     pub(crate) bitrate_psi: AtomicU64,
     pub(crate) bitrate_payload: AtomicU64,
@@ -76,8 +78,7 @@ pub struct OutputStats {
     pub(crate) bitrate_adjust_null: AtomicU64,
     pub(crate) fps: AtomicU64,
 
-    pub(crate) v_buffer_stats: BufferStats,
-    pub(crate) a_buffer_stats: BufferStats,
+    pub(crate) buffers_stats: RwLock<HashMap<u16, BufferStats>>,
 
     pub(crate) dts_drift: RwLock<HashMap<u16, i64>>,
     pub(crate) pcr_drift: AtomicI64,
@@ -96,6 +97,8 @@ impl OutputStats {
             in_buffer_len: AtomicU64::new(0),
             max_in_buffer_size: AtomicU64::new(0),
 
+            sync_pid: AtomicU16::new(0),
+
             bitrate: AtomicU64::new(0),
             bitrate_psi: AtomicU64::new(0),
             bitrate_payload: AtomicU64::new(0),
@@ -104,16 +107,7 @@ impl OutputStats {
             bitrate_adjust_null: AtomicU64::new(0),
             fps: AtomicU64::new(0),
 
-            v_buffer_stats: BufferStats {
-                size: AtomicUsize::new(0),
-                duration: AtomicU64::new(0),
-                max_buffer_size: AtomicU64::new(0),
-            },
-            a_buffer_stats: BufferStats {
-                size: AtomicUsize::new(0),
-                duration: AtomicU64::new(0),
-                max_buffer_size: AtomicU64::new(0),
-            },
+            buffers_stats: RwLock::new(HashMap::new()),
             dts_drift: RwLock::new(HashMap::new()),
             pcr_drift: AtomicI64::new(0),
             buffer_duration_ms: AtomicU64::new(0),
@@ -123,6 +117,11 @@ impl OutputStats {
             dirty: AtomicUsize::new(0),
         }
     }
+
+    pub fn set_sync_pid(&self, sync_pid: u16) {
+        self.sync_pid.store(sync_pid, Ordering::Relaxed);
+    }
+
     pub fn update_in_buffer(&self, in_buff: &BytesMut) {
         self.in_buffer_len
             .store(in_buff.len() as u64, Ordering::Relaxed);
@@ -187,9 +186,9 @@ impl OutputStats {
     }
 
     pub fn update_cc(&self, cc: &HashMap<u16, usize>) {
-        if let Ok(mut guard_cc) = self.cc.write() {
+        if let Ok(mut guard) = self.cc.write() {
             for (pid, new_count) in cc {
-                guard_cc.insert(*pid, *new_count);
+                guard.insert(*pid, *new_count);
             }
         }
     }
@@ -203,33 +202,50 @@ impl OutputStats {
             .store(last_ready_time.timestamp(), Ordering::Relaxed);
     }
 
-    pub fn update_v_buffer(&self, buffer: &OutBuffer) {
-        self.v_buffer_stats
-            .size
-            .store(buffer.size(), Ordering::Relaxed);
-        self.v_buffer_stats
-            .duration
-            .store(buffer.duration_ms(), Ordering::Relaxed);
+    pub fn update_out_buffer(&self, pid: u16, buffer: &OutBuffer) {
+        if let Ok(mut guard) = self.buffers_stats.write() {
+            if let Some(buff) = guard.get(&pid) {
+                buff
+                    .size
+                    .store(buffer.size(), Ordering::Relaxed);
+                buff
+                    .duration
+                    .store(buffer.duration_ms(), Ordering::Relaxed);
+            }
+        }
+
     }
 
-    pub fn update_a_buffer(&self, buffer: &OutBuffer) {
-        self.a_buffer_stats
-            .size
-            .store(buffer.size(), Ordering::Relaxed);
-        self.a_buffer_stats
-            .duration
-            .store(buffer.duration_ms(), Ordering::Relaxed);
+    pub fn add_buffers_stat(&self, pid: u16) {
+        if let Ok(mut guard) = self.buffers_stats.write() {
+            guard.insert(pid, BufferStats {
+                    size: AtomicUsize::new(0),
+                    duration: AtomicU64::new(0),
+                    max_buffer_size: AtomicU64::new(0),
+                });
+        }
     }
-    
+
     pub fn update_max_in_buffer_size(&self, size: usize) {
         self.max_in_buffer_size.fetch_max(size as u64, Ordering::Relaxed);
     }
 
-    pub fn update_max_out_buffer_size(&self, a_size: usize, v_size: usize) {
-        self.a_buffer_stats.max_buffer_size.fetch_max(a_size as u64, Ordering::Relaxed);
-        self.v_buffer_stats.max_buffer_size.fetch_max(v_size as u64, Ordering::Relaxed);
+    pub fn clear_max_buffer_size(&self) {
+        self.max_in_buffer_size.store(0, Ordering::Relaxed);
+        if let Ok(mut guard) = self.buffers_stats.write() {
+            guard.iter_mut().for_each(|(_, buff_stats)|
+                buff_stats.max_buffer_size.store(0, Ordering::Relaxed)
+            );
+        }
     }
 
+    pub fn update_max_out_buffer_size(&self, pid: u16, size: u64) {
+        if let Ok(mut guard) = self.buffers_stats.write() {
+            if let Some(buff) = guard.get(&pid) {
+                buff.max_buffer_size.store(size, Ordering::Relaxed)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]

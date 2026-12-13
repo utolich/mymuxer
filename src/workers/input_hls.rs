@@ -6,8 +6,10 @@ use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
+
+const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn remote(
     tx: broadcast::Sender<Bytes>,
@@ -29,7 +31,7 @@ pub async fn remote(
     let err_timer_duration: i32 = 3;
     let err_count_per_min = 60_i32.saturating_div(err_timer_duration);
 
-    let client = HlsClient::new()?;
+    let client = HlsClient::new(url)?;
 
     let mut dirty = false;
 
@@ -40,11 +42,15 @@ pub async fn remote(
                 helper.log_pause("Input hls stopped");
                 break 'send;
             },
-            res = client.get(url, cancel.clone()) => res
+            res = client.get(cancel.clone()) => res
         };
 
         match response {
             Ok((mut receiver, client_handle)) => {
+                let mut last_chunk_at = Instant::now();
+                let input_timeout = sleep(INPUT_TIMEOUT);
+                tokio::pin!(input_timeout);
+
                 loop {
                     tokio::select! {
                         biased;
@@ -60,8 +66,10 @@ pub async fn remote(
                         res = receiver.recv() => {
                             match res {
                                 Some(chunk) => {
+                                    last_chunk_at = Instant::now();
+                                    input_timeout.as_mut().reset(last_chunk_at + INPUT_TIMEOUT);
                                     sent_bytes += chunk.len();
-                                    send_broadcast_chunks(&tx, chunk);
+                                    send_broadcast_chunks(&tx, chunk)?;
                                     if dirty {
                                         dirty = false;
                                         helper.cmd_unmark_dirty_now()
@@ -80,6 +88,20 @@ pub async fn remote(
                                 }
                             };
                         },
+                        _ = &mut input_timeout => {
+                            dirty = true;
+                            let idle_ms = Instant::now().duration_since(last_chunk_at).as_millis();
+                            helper.mark_dirty(&format!(
+                                "Input timeout: no data for {} ms, reconnecting",
+                                idle_ms
+                            ));
+                            match misc::wait_and_abort(client_handle).await {
+                                Ok(true) => helper.log("Input HLS did not stop within timeout, aborting"),
+                                Ok(false) => helper.log("Input HLS stopped"),
+                                Err(e) => helper.log(&format!("Input HLS error: {}", e)),
+                            }
+                            break;
+                        }
                         _ = timer_stats.tick() => {
                             let bitrate: u64 = (sent_bytes * 8) as u64;
                             stats.update_bitrate(bitrate);

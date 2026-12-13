@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tracing::error;
+use crate::packet::TS_PACKET_SIZE;
 use crate::psi::pat::PatInfo;
 use crate::psi::pmt::PmtInfo;
 
@@ -20,6 +21,7 @@ const MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024;
 const BUFFER_DURATION_PROBE_MS: usize = 5_000;
 const BUFFER_DURATION_OVERFLOW_MS: usize = 500;
 
+const PERIOD_PCR_MS: u64 = 20; // 20-40 ms
 const PERIOD_PAT_MS: u64 = 100;
 const PERIOD_PMT_MS: u64 = 100;
 const PERIOD_SDT_MS: u64 = 1_000;
@@ -32,6 +34,8 @@ const DTS_PCR_DIFF_MS: u64 = 300;
 const MIN_DTS_PCR_DIFF_MS: i64 = 0;
 const MAX_DTS_PCR_DIFF_MS: i64 = 800;
 
+const STATS_ERROR_TIMEOUT_SEC: i64 = 30;
+
 const MIN_JITTER_MS: u64 = 30;
 const MAX_JITTER_MS: u64 = 1_000;
 const DTS_MASK: u64 = (1u64 << 33) - 1;
@@ -39,8 +43,9 @@ const DTS_HALF: u64 = 1u64 << 32;
 // PCR is a 33-bit base plus an extension in the range 0..300.
 const PCR_CYCLE: u64 = (1u64 << 33) * 300;
 const PCR_HALF: u64 = PCR_CYCLE / 2;
-
 const PCR_HZ: u128 = 27_000_000;
+
+
 
 fn dts_after(a: u64, b: u64) -> bool {
     let diff = (a.wrapping_sub(b)) & DTS_MASK;
@@ -135,11 +140,13 @@ pub(crate) fn sync_buffer(buff: &mut BytesMut) -> bool {
 }
 
 struct UpdateTimers {
+    insert_pcr: Option<u64>,
     insert_pat: Option<u64>,
     insert_pmt: Option<u64>,
     insert_sdt: Option<u64>,
 }
 
+#[derive(Clone)]
 struct TsPacket {
     data: [u8; packet::TS_PACKET_SIZE],
     pid: u16,
@@ -259,14 +266,12 @@ pub struct PacketHandler {
     pub(crate) helper: Helper,
     is_ready: bool,
     is_sync: bool,
-    // is_buffer_process_async: bool,
-    // process_notify: Arc<Notify>,
 
     in_buff: BytesMut,
     frame_buff: BytesMut,
 
-    out_buff_v: OutBuffer,
-    out_buff_a: OutBuffer,
+    out_buffers: HashMap<u16, OutBuffer>,
+    sync_pid: u16,
 
     check_buffer_size: bool,
     min_buff_size: usize,
@@ -275,6 +280,8 @@ pub struct PacketHandler {
     last_pts_dts: HashMap<u16, (u64, u64)>,
     last_cc: HashMap<u16, u8>,
     cc_errors: HashMap<u16, usize>,
+
+    last_payload_cc: HashMap<u16, u8>,
 
     buffer_duration_ms: u64,
     jitter_ms: u64,
@@ -309,46 +316,66 @@ pub struct PacketHandler {
     dirty_pat: bool,
     dirty_pmt: bool,
     dirty_ca: bool,
+    dirty_psi: bool,
+    dirty_payload: bool,
 }
 
 impl PacketHandler {
     pub fn new(output: Output, helper: Helper, stats: Arc<OutputStats>) -> Option<Self> {
-        let pcr_restamper = if !output.proxy {
-            Some(PcrRestamper::new(output.cbr as u64))
-        } else {
-            None
-        };
-
-        let biss = init_biss(&output.biss_key)
-            .inspect_err(|e| {
-                helper.clone().log(&format!("BISS init failed: {}", e));
-            })
-            .ok();
-
         // ToDo
         if output.programs.len() > 1 {
             error!("No support multiple programs");
             return None;
         }
 
+        let mut pcr_restamper: Option<PcrRestamper> = None;
+        let mut biss: Option<Biss1Descrambler> = None;
+        let mut out_buffers = HashMap::new();
         let mut cc_errors = HashMap::new();
         let mut buffer_duration_ms = 0;
         let mut jitter_ms = 0;
         let mut adjust_buf = 0;
+        let mut sync_pid = None;
 
-        output.programs.iter().for_each(|program| {
-            program.audio_pids.iter().for_each(|pid| {
-                cc_errors.insert(*pid, 0);
-                stats.update_dts_drift(*pid, 0);
+        if !output.proxy {
+            pcr_restamper = Some(PcrRestamper::new(output.cbr as u64));
+            biss = init_biss(&output.biss_key)
+                .inspect_err(|e| {
+                    helper.clone().log(&format!("BISS init failed: {}", e));
+                })
+                .ok();
+
+            output.programs.iter().for_each(|program| {
+                program.video_pids.iter().for_each(|pid| {
+                    if sync_pid.is_none() {
+                        sync_pid = Some(*pid);
+                    }
+                    cc_errors.insert(*pid, 0);
+                    stats.update_dts_drift(*pid, 0);
+                    out_buffers.insert(*pid, OutBuffer::new());
+                    stats.add_buffers_stat(*pid);
+                });
+                program.audio_pids.iter().for_each(|pid| {
+                    if sync_pid.is_none() {
+                        sync_pid = Some(*pid);
+                    }
+                    cc_errors.insert(*pid, 0);
+                    stats.update_dts_drift(*pid, 0);
+                    out_buffers.insert(*pid, OutBuffer::new());
+                    stats.add_buffers_stat(*pid);
+                });
+                buffer_duration_ms = program.buffer_duration;
+                jitter_ms = program.jitter.clamp(MIN_JITTER_MS, MAX_JITTER_MS);
+                adjust_buf = program.adjust_buf;
             });
-            program.video_pids.iter().for_each(|pid| {
-                cc_errors.insert(*pid, 0);
-                stats.update_dts_drift(*pid, 0);
-            });
-            buffer_duration_ms = program.buffer_duration;
-            jitter_ms = program.jitter.clamp(MIN_JITTER_MS, MAX_JITTER_MS);
-            adjust_buf = program.adjust_buf;
-        });
+
+            if sync_pid.is_none() {
+                return None;
+            }
+        }
+
+        let sync_pid = sync_pid.unwrap_or(0);
+        stats.set_sync_pid(sync_pid);
         stats.update_cc(&cc_errors);
 
         Some(Self {
@@ -360,8 +387,8 @@ impl PacketHandler {
             in_buff: BytesMut::with_capacity(IN_BUFFER_SIZE),
             frame_buff: BytesMut::with_capacity(FRAME_BUFFER_SIZE),
 
-            out_buff_v: OutBuffer::new(),
-            out_buff_a: OutBuffer::new(),
+            out_buffers,
+            sync_pid,
 
             check_buffer_size: false,
             min_buff_size: MIN_BUFFER_SIZE,
@@ -370,6 +397,8 @@ impl PacketHandler {
             last_pts_dts: HashMap::new(),
             last_cc: HashMap::new(),
             cc_errors,
+
+            last_payload_cc: HashMap::new(),
 
             pat_info: Vec::new(),
             pmt_info: None,
@@ -384,6 +413,7 @@ impl PacketHandler {
             psi_reasm: psi::SectionReassemblerMap::new(),
 
             timers: UpdateTimers {
+                insert_pcr: None,
                 insert_pat: None,
                 insert_pmt: None,
                 insert_sdt: None,
@@ -408,6 +438,8 @@ impl PacketHandler {
             dirty_pat: false,
             dirty_pmt: false,
             dirty_ca: false,
+            dirty_psi: false,
+            dirty_payload: false,
         })
     }
 
@@ -433,13 +465,17 @@ impl PacketHandler {
         })
     }
 
+    pub fn out_buff(&self) -> &OutBuffer {
+        self.out_buffers.get(&self.sync_pid).unwrap()
+    }
+
     pub fn calculate_fps(&self) -> Option<f64> {
-        if self.out_buff_v.unique_frames_count < 2 {
+        if self.out_buff().unique_frames_count < 2 {
             return None;
         }
 
-        let first = self.out_buff_v.inner.iter().find(|p| p.pusi);
-        let last = self.out_buff_v.inner.iter().rev().find(|p| p.pusi);
+        let first = self.out_buff().inner.iter().find(|p| p.pusi);
+        let last = self.out_buff().inner.iter().rev().find(|p| p.pusi);
 
         match (first, last) {
             (Some(first), Some(last)) => {
@@ -447,7 +483,7 @@ impl PacketHandler {
                 if diff_ticks == 0 {
                     return None;
                 }
-                let actual_intervals = (self.out_buff_v.unique_frames_count - 1) as f64;
+                let actual_intervals = (self.out_buff().unique_frames_count - 1) as f64;
                 let average_delta = diff_ticks as f64 / actual_intervals;
 
                 Some(90000.0 / average_delta)
@@ -461,28 +497,25 @@ impl PacketHandler {
     }
 
     fn buffers_clear(&mut self) {
-        let msg = format!(
-            "Buffers clear: v:{},  a:{}",
-            self.out_buff_v.size(),
-            self.out_buff_a.size()
-        );
+        let msg = format!("Buffers clear: {}", self.format_buffers_size());
         self.is_ready = false;
         self.helper.mark_dirty(&msg);
-        self.out_buff_v.clear();
-        self.out_buff_a.clear();
+        self.out_buffers.iter_mut().for_each(|(_, buffer)|
+            buffer.clear()
+        );
         self.min_buff_size = MIN_BUFFER_SIZE;
         self.max_buff_size = MAX_BUFFER_SIZE;
         self.last_pts_dts = HashMap::new();
-        self.stats.update_max_in_buffer_size(0);
-        self.stats.update_max_out_buffer_size(0, 0);
+        self.stats.clear_max_buffer_size();
     }
 
     fn buffer_adjust(&mut self) {
-        while self.out_buff_v.duration_ms() > self.buffer_duration_ms {
-            self.get_a_or_v();
+        while self.out_buff().duration_ms() > self.buffer_duration_ms {
+            self.get_packet();
         }
-        self.out_buff_a.inner.shrink_to_fit();
-        self.out_buff_v.inner.shrink_to_fit();
+        self.out_buffers.iter_mut().for_each(|(_, buffer)|
+            buffer.inner.shrink_to_fit()
+        );
         self.in_buff = BytesMut::from(&self.in_buff[..]);
     }
 
@@ -499,7 +532,9 @@ impl PacketHandler {
         self.in_buff.extend_from_slice(&chunk);
         self.stats.update_max_in_buffer_size(self.in_buff.len());
         self.process();
-        self.stats.update_max_out_buffer_size(self.out_buff_a.size(), self.out_buff_v.size());
+        self.out_buffers.iter().for_each(|(&pid, buffer)|
+             self.stats.update_max_out_buffer_size(pid, buffer.size() as u64)
+        );
     }
 
     fn pat_transport_stream_id(&self) -> u16 {
@@ -731,6 +766,7 @@ impl PacketHandler {
 
 
                     match pid {
+                        _ if self.is_dirty() => continue,
                         0x1FFF => continue,
                         0x0000 => {
                             if !self.pat_ready || !self.is_ready {
@@ -741,7 +777,6 @@ impl PacketHandler {
                             && (!self.pmt_ready || !self.is_ready) => {
                             self.process_pmt(&mut pkt_data);
                         },
-                        _ if self.is_dirty() => continue,
                         0x0011 => {
                             if self.pat_ready && !self.sdt_ready {
                                 self.process_sdt(&mut pkt_data);
@@ -761,13 +796,13 @@ impl PacketHandler {
                                         if delta_ms > DISCONTINUITY_THRESHOLD_MS {
                                             discontinuity = true;
                                             self.helper.log(&format!(
-                                                "Discontinuity pid: {:#x}, dts jump: {} ms, v:{}, a:{}", pid, delta_ms, self.out_buff_v.size(), self.out_buff_a.size()
+                                                "Discontinuity pid: {:#x}, dts jump: {} ms", pid, delta_ms
                                             ));
                                         }
                                     } else {
                                         discontinuity = true;
                                         self.helper.log(&format!(
-                                            "Discontinuity pid: {:#x}, invalid dts, v:{}, a:{}", pid, self.out_buff_v.size(), self.out_buff_a.size()
+                                            "Discontinuity pid: {:#x}, invalid dts", pid
                                         ));
                                     }
                                 }
@@ -782,10 +817,8 @@ impl PacketHandler {
                                     ts_packet.extract_pcr();
                                 }
 
-                                if self.is_video_pid(&pid) {
-                                    self.out_buff_v.push_back(ts_packet);
-                                } else if self.is_audio_pid(&pid) {
-                                    self.out_buff_a.push_back(ts_packet);
+                                if let Some(out_buff) = self.out_buffers.get_mut(&pid) {
+                                    out_buff.push_back(ts_packet);
                                 }
                             }
                         },
@@ -828,7 +861,7 @@ impl PacketHandler {
             self.helper.log("Generated SDT from config");
         }
 
-        match (self.out_buff_v.front(), self.out_buff_v.back()) {
+        match (self.out_buff().front(), self.out_buff().back()) {
             (Some(first), Some(last)) => {
                 if dts_after(first.dts, last.dts) {
                     self.helper.log(&format!(
@@ -840,33 +873,44 @@ impl PacketHandler {
                     let mut bitrate = self.get_bitrate().unwrap_or(0);
 
                     if bitrate == 0 {
-                        let probe_buffer_duration = self.out_buff_v.duration_ms();
+                        let probe_buffer_duration = self.out_buff().duration_ms();
                         if probe_buffer_duration >= BUFFER_DURATION_PROBE_MS as u64 {
-                            let probe_buff_size = self.out_buff_v.size() + self.out_buff_a.size();
+                            let mut probe_buff_size = 0;
+                            self.out_buffers.iter().for_each(|(_, buffer)|
+                                probe_buff_size += buffer.size()
+                            );
                             bitrate = probe_buff_size as u64 * 8 / probe_buffer_duration;
 
                             let msg = format!(
-                                "Probe bitrate: duration {} ms, size: {}, bitrate {} kbit/sec",
+                                "Probe bitrate: duration {} ms, size: {}, bitrate {} Kib/sec",
                                 probe_buffer_duration, probe_buff_size, bitrate
                             );
                             self.helper.log_info(&msg);
 
-                            bitrate = (bitrate as f64 * 1.2 * 1024.00) as u64;
+                            let psi_bitrate = (1_000.00 / PERIOD_PCR_MS as f64
+                                + 1_000.00 / PERIOD_PAT_MS as f64
+                                + 1_000.00 / PERIOD_PMT_MS as f64
+                                + 1_000.00 / PERIOD_SDT_MS as f64)
+                                * packet::TS_PACKET_SIZE as f64 * 8.00;
+
+                            bitrate = (bitrate as f64 * 1.2 * 1024.00 + psi_bitrate) as u64;
                             if let Some(r) = self.pcr_restamper.as_mut() {
                                 if r.target_bitrate_bps == 0 {
                                     r.target_bitrate_bps = bitrate;
                                 }
                             }
-
                             self.fps = self.calculate_fps().unwrap_or(0.0);
                         }
                     }
 
                     if bitrate != 0 {
-                        let buffer_duration = self.out_buff_v.duration_ms();
+                        let buffer_duration = self.out_buff().duration_ms();
                         if buffer_duration >= self.buffer_duration_ms {
                             self.buffer_adjust();
-                            let buff_size = self.out_buff_v.size() + self.out_buff_a.size();
+                            let mut buff_size = 0;
+                            self.out_buffers.iter().for_each(|(_, buffer)|
+                                buff_size += buffer.size()
+                            );
                             // self.min_buff_size =
                             //     self.get_pkt_size() as usize;
 
@@ -878,12 +922,12 @@ impl PacketHandler {
                                 (bitrate as f64 * max_duration_ms / 8.00 / 1_000.00) as usize;
 
                             let msg = format!(
-                                "Buffer ready: size: {} bytes, min: {} bytes, max: {} bytes",
+                                "Buffer ready: size: {} B, min: {} B, max: {} B",
                                 buff_size, self.min_buff_size, self.max_buff_size
                             );
                             self.helper.log_info(&msg);
 
-                            if let Some(pkt) = self.out_buff_v.front() {
+                            if let Some(pkt) = self.out_buff().front() {
                                 self.resync(pkt.dts);
                                 self.cc_errors = HashMap::new();
                                 self.is_ready = true;
@@ -901,23 +945,48 @@ impl PacketHandler {
     }
 
     pub fn update_stats(&mut self) {
-        self.stats.update_in_buffer(&self.in_buff);
-        self.stats.update_v_buffer(&self.out_buff_v);
-        self.stats.update_a_buffer(&self.out_buff_a);
-        self.stats.update_cc(&self.cc_errors);
-        self.stats.update_bitrate_psi(&mut self.count_psi_packets);
-        self.stats
-            .update_bitrate_payload(&mut self.count_payload_packets);
-        self.stats.update_bitrate_null(&mut self.count_null_packets);
-        self.stats
-            .update_bitrate_adjust_payload(&mut self.count_adjust_packets_payload);
-        self.stats
-            .update_bitrate_adjust_null(&mut self.count_adjust_packets_null);
-        let fps = self.calculate_fps().unwrap_or(self.fps);
-        self.stats.update_fps(&fps);
-        self.stats.update_buffer_duration(self.buffer_duration_ms);
-        self.stats.update_jitter(self.jitter_ms);
-        self.stats.update_adjust_buf(self.adjust_buf);
+        if !self.output.proxy {
+            // ToDo cc errors
+            if Utc::now().timestamp() - self.stats.last_ready_timestamp.load(Ordering::Relaxed) > STATS_ERROR_TIMEOUT_SEC {
+                if self.count_payload_packets + self.count_adjust_packets_payload == 0 {
+                    if self.dirty_payload {
+                        self.helper.mark_dirty("No payload");
+                    } else {
+                        self.dirty_payload = true;
+                    }
+                } else {
+                    self.dirty_payload = false;
+                }
+                if self.count_psi_packets == 0 {
+                    if self.dirty_psi {
+                        self.helper.mark_dirty("No PSI packets");
+                    } else {
+                        self.dirty_psi = true;
+                    }
+                } else {
+                    self.dirty_psi = false;
+                }
+            }
+
+            self.stats.update_in_buffer(&self.in_buff);
+            self.out_buffers.iter().for_each(|(&pid, buffer)|
+                self.stats.update_out_buffer(pid, buffer)
+            );
+            self.stats.update_cc(&self.cc_errors);
+            self.stats.update_bitrate_psi(&mut self.count_psi_packets);
+            self.stats
+                .update_bitrate_payload(&mut self.count_payload_packets);
+            self.stats.update_bitrate_null(&mut self.count_null_packets);
+            self.stats
+                .update_bitrate_adjust_payload(&mut self.count_adjust_packets_payload);
+            self.stats
+                .update_bitrate_adjust_null(&mut self.count_adjust_packets_null);
+            let fps = self.calculate_fps().unwrap_or(self.fps);
+            self.stats.update_fps(&fps);
+            self.stats.update_buffer_duration(self.buffer_duration_ms);
+            self.stats.update_jitter(self.jitter_ms);
+            self.stats.update_adjust_buf(self.adjust_buf);
+        }
         self.stats.update_dirty(self.is_dirty());
     }
 
@@ -947,13 +1016,16 @@ impl PacketHandler {
 
     fn is_buffer_overflow(&mut self, rate: usize) -> bool {
         let max_buff_size = self.max_buff_size * rate;
-        if self.out_buff_v.size() + self.out_buff_a.size() > max_buff_size {
+        let mut buff_size = 0;
+        self.out_buffers.iter().for_each(|(_, buffer)|
+            buff_size += buffer.size()
+        );
+
+        if buff_size > max_buff_size {
             if rate > 1 {
                 self.helper.log(&format!(
-                    "Buffer overflow: v:{}, a:{}, max:{}",
-                    self.out_buff_v.size(),
-                    self.out_buff_a.size(),
-                    max_buff_size,
+                    "Buffer overflow: {}, max:{}",
+                    self.format_buffers_size(), max_buff_size
                 ));
             };
 
@@ -961,6 +1033,14 @@ impl PacketHandler {
         };
 
         false
+    }
+
+    fn format_buffers_size(&self) -> String {
+        self.out_buffers
+            .iter()
+            .map(|(pid, buff)| format!("{:#x}: {}", pid, buff.size()))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn is_video_pid(&self, pid: &u16) -> bool {
@@ -1008,6 +1088,7 @@ impl PacketHandler {
                     let pid = packet::pkt_pid(&pkt_data);
 
                     match pid {
+                        _ if self.is_dirty() => continue,
                         0x0000 => {
                             self.process_pat(&mut pkt_data);
                             if !self.dirty_pat {
@@ -1022,7 +1103,6 @@ impl PacketHandler {
                                 self.frame_buff.extend_from_slice(self.pmt.as_slice());
                             }
                         },
-                        _ if self.is_dirty() => continue,
                         id if id == self.get_program().pcr_pid => {
                             self.frame_buff.extend_from_slice(&pkt_data);
                         },
@@ -1055,6 +1135,32 @@ impl PacketHandler {
         send_bytes
     }
 
+    fn flush_pcr_packet(&mut self) -> Option<[u8; TS_PACKET_SIZE]> {
+        let pcr = self
+            .pcr_restamper
+            .as_ref()
+            .and_then(|r| r.get_pcr()
+            );
+        match (pcr, self.timers.insert_pcr) {
+            (Some(pcr), Some(ins_pcr)) => {
+                let limit = pcr_add(ins_pcr, PERIOD_PCR_MS * 27_000);
+                if pcr_after(pcr, limit) {
+                    self.timers.insert_pcr = Some(pcr);
+                    let cc = self.last_payload_cc.get(&self.get_program().pcr_pid).unwrap_or(&0);
+                    Some(packet::pcr_prepare_pkt(self.get_program().pcr_pid, *cc))
+                } else {
+                    None
+                }
+            }
+            (Some(pcr), None) => {
+                self.timers.insert_pcr = Some(pcr);
+                let cc = self.last_payload_cc.get(&self.get_program().pcr_pid).unwrap_or(&0);
+                Some(packet::pcr_prepare_pkt(self.get_program().pcr_pid, *cc))
+            }
+            _ => None
+        }
+    }
+
     fn flush_psi_packets(&mut self, out: &mut BytesMut) -> usize {
         let pkt_count = 1;
 
@@ -1065,23 +1171,25 @@ impl PacketHandler {
             .and_then(|r| r.get_pcr()
             );
         if self.pat_ready {
-            match (pcr, self.timers.insert_pat) {
-                (Some(pcr), Some(ins_pat)) => {
-                    let limit = pcr_add(ins_pat, PERIOD_PAT_MS * 27_000);
-                    if pcr_after(pcr, limit) {
+            if pkt_count > flush_count {
+                match (pcr, self.timers.insert_pat) {
+                    (Some(pcr), Some(ins_pat)) => {
+                        let limit = pcr_add(ins_pat, PERIOD_PAT_MS * 27_000);
+                        if pcr_after(pcr, limit) {
+                            self.timers.insert_pat = Some(pcr);
+                            packet::pkt_next(self.pat.as_mut_slice());
+                            out.extend_from_slice(self.pat.as_slice());
+                            flush_count += 1;
+                        }
+                    }
+                    (Some(pcr), None) => {
                         self.timers.insert_pat = Some(pcr);
                         packet::pkt_next(self.pat.as_mut_slice());
                         out.extend_from_slice(self.pat.as_slice());
                         flush_count += 1;
                     }
+                    _ => {}
                 }
-                (Some(pcr), None) => {
-                    self.timers.insert_pat = Some(pcr);
-                    packet::pkt_next(self.pat.as_mut_slice());
-                    out.extend_from_slice(self.pat.as_slice());
-                    flush_count += 1;
-                }
-                _ => {}
             }
         }
         if self.pmt_ready {
@@ -1138,7 +1246,7 @@ impl PacketHandler {
         };
 
         while self.frame_buff.len() < FRAME_BUFFER_SIZE {
-            match self.flush_packet_for_vbr() {
+            match self.flush_packet() {
                 Some(pkt) => self.frame_buff.extend_from_slice(&pkt),
                 None => break,
             }
@@ -1152,7 +1260,7 @@ impl PacketHandler {
         None
     }
 
-    pub fn flush_packet_for_vbr(&mut self) -> Option<Bytes> {
+    pub fn flush_packet(&mut self) -> Option<Bytes> {
         if self.is_dirty() || !self.is_ready {
             return None;
         };
@@ -1169,25 +1277,13 @@ impl PacketHandler {
             pkt_count = pkt_count.saturating_sub(flush_count);
         }
 
-        let mut first_pcr: Option<u64> = None;
-
         for _ in 0..pkt_count {
-            match self.get_a_or_v() {
+            match self.get_packet() {
                 Some(pkt) => {
                     self.count_payload_packets += 1;
                     out.extend_from_slice(&pkt.data);
-                    if let Some(pcr) = pkt.pcr {
-                        if first_pcr.is_none() {
-                            first_pcr = Some(pcr);
-                        }
-                    }
                 },
                 None => break
-            }
-        }
-        if let Some(pcr) = first_pcr {
-            if let Some(r) = self.pcr_restamper.as_mut() {
-                r.first_pcr_value = Some(pcr);
             }
         }
 
@@ -1197,6 +1293,60 @@ impl PacketHandler {
             None
         }
     }
+
+    // pub fn flush_packet_for_vbr(&mut self) -> Option<Bytes> {
+    //     if self.is_dirty() || !self.is_ready {
+    //         return None;
+    //     };
+    //
+    //     let pkt_size = self.get_pkt_size() as usize;
+    //     let mut pkt_count = pkt_size / packet::TS_PACKET_SIZE;
+    //     let mut out = BytesMut::with_capacity(pkt_size);
+    //
+    //     let flush_count = self.flush_psi_packets(&mut out);
+    //     if flush_count > 0 {
+    //         self.count_psi_packets += flush_count;
+    //         pkt_count = pkt_count.saturating_sub(flush_count);
+    //     }
+    //
+    //     if pkt_count > 0 {
+    //         let is_adjust = self.adjust_buf != 0;
+    //         // let min_limit = self.buffer_duration_ms as f64 * (1.00 - self.adjust_buf as f64 / 100.00);
+    //         let max_limit = self.buffer_duration_ms as f64 * (1.00 + self.adjust_buf as f64 / 100.00);
+    //         for _ in 0..pkt_count {
+    //             let pkt = match self.get_packet_ready() {
+    //                 Some(pkt) => Some(pkt),
+    //                 None => if is_adjust {
+    //                     if self.is_dirty() || self.out_buff().is_dirty() || self.is_buffer_overflow(1) {
+    //                         self.get_packet()
+    //                     } else if self.out_buff().duration_ms() > max_limit as u64 {
+    //                         self.get_packet_drain()
+    //                     } else {
+    //                         None
+    //                     }
+    //                 } else {
+    //                     None
+    //                 }
+    //             };
+    //
+    //             if let Some(pkt) = pkt {
+    //                 self.count_payload_packets += 1;
+    //                 if let Some(pcr) = pkt.pcr {
+    //                     if let Some(r) = self.pcr_restamper.as_mut() {
+    //                         r.first_pcr_value = Some(pcr);
+    //                     }
+    //                 };
+    //                 out.extend_from_slice(&pkt.data);
+    //             }
+    //         }
+    //     }
+    //
+    //     if !out.is_empty() {
+    //         Some(out.freeze())
+    //     } else {
+    //         None
+    //     }
+    // }
 
     pub fn flush_packet_for_cbr(&mut self) -> Option<Bytes> {
         if self.is_dirty() || !self.is_ready {
@@ -1218,57 +1368,71 @@ impl PacketHandler {
             pkt_count = pkt_count.saturating_sub(flush_count);
         }
 
-        let is_adjust = self.adjust_buf != 0;
-        let min_limit = self.buffer_duration_ms as f64 * (1.00 - self.adjust_buf as f64 / 100.00);
-        let max_limit = self.buffer_duration_ms as f64 * (1.00 + self.adjust_buf as f64 / 100.00);
-
-        for _ in 0..pkt_count {
-
-            if let Some(r) = self.pcr_restamper.as_mut() {
-                r.total_packets_sent += 1;
-            }
-
-            if is_adjust {
-                if !self.out_buff_v.is_dirty() && self.out_buff_v.duration_ms() < min_limit as u64 {
-                    out.extend_from_slice(&packet::TS_NULL_PACKET);
-                    self.count_adjust_packets_null += 1;
-                    continue;
+        if pkt_count > 0 {
+            if let Some(mut pcr_pkt) = self.flush_pcr_packet() {
+                if let Some(r) = self.pcr_restamper.as_mut() {
+                    r.total_packets_sent += 1;
+                    if let Some(new_pcr) = r.process_packet(&mut pcr_pkt) {
+                        self.timers.insert_pcr = Some(new_pcr);
+                        out.extend_from_slice(&pcr_pkt);
+                        self.count_psi_packets += 1;
+                        pkt_count = pkt_count.saturating_sub(1);
+                    }
                 }
             }
+        }
 
-            let packet = self.get_a_or_v_ready();
+        if pkt_count > 0 {
+            let is_adjust = self.adjust_buf != 0;
+            let min_limit = self.buffer_duration_ms as f64 * (1.00 - self.adjust_buf as f64 / 100.00);
+            let max_limit = self.buffer_duration_ms as f64 * (1.00 + self.adjust_buf as f64 / 100.00);
 
-            let data = match packet {
-                Some(pkt) => {
-                    self.count_payload_packets += 1;
-                    self.process_packet(pkt)
+            for _ in 0..pkt_count {
+                if let Some(r) = self.pcr_restamper.as_mut() {
+                    r.total_packets_sent += 1;
                 }
-                None => {
-                    if is_adjust {
-                        let pkt =
-                            if self.is_dirty() || self.out_buff_v.is_dirty() || self.is_buffer_overflow(1) {
-                                self.get_a_or_v()
-                            } else if self.out_buff_v.duration_ms() > max_limit as u64 {
-                                self.get_a_or_v_drain()
+
+                if is_adjust {
+                    if !self.out_buff().is_dirty() && self.out_buff().duration_ms() < min_limit as u64 {
+                        out.extend_from_slice(&packet::TS_NULL_PACKET);
+                        self.count_adjust_packets_null += 1;
+                        continue;
+                    }
+                }
+
+                let packet = self.get_packet_ready();
+
+                let data = match packet {
+                    Some(pkt) => {
+                        self.count_payload_packets += 1;
+                        self.process_packet(pkt)
+                    }
+                    None => {
+                        if is_adjust {
+                            let pkt =
+                                if self.is_dirty() || self.out_buff().is_dirty() || self.is_buffer_overflow(1) {
+                                    self.get_packet()
+                                } else if self.out_buff().duration_ms() > max_limit as u64 {
+                                    self.get_packet_drain()
+                                } else {
+                                    None
+                                };
+
+                            if let Some(pkt) = pkt {
+                                self.count_adjust_packets_payload += 1;
+                                self.process_packet(pkt)
                             } else {
-                                None
-                            };
-
-                        if let Some(pkt) = pkt {
-                            self.count_adjust_packets_payload += 1;
-                            self.process_packet(pkt)
+                                self.count_null_packets += 1;
+                                packet::TS_NULL_PACKET
+                            }
                         } else {
                             self.count_null_packets += 1;
                             packet::TS_NULL_PACKET
                         }
-                    } else {
-                        self.count_null_packets += 1;
-                        packet::TS_NULL_PACKET
                     }
-                }
-            };
-
-            out.extend_from_slice(&data);
+                };
+                out.extend_from_slice(&data);
+            }
         }
 
         Some(out.freeze())
@@ -1285,83 +1449,113 @@ impl PacketHandler {
 
         if discontinuity {
             packet::pkt_set_discontinuity(&mut data);
-            self.resync(pkt.dts);
+            if self.sync_pid == pkt.pid {
+                self.resync(pkt.dts);
+            }
         }
 
         if pkt.pid == self.get_program().pcr_pid {
-            let mut restamp_result = None;
+            // let mut restamp_result = None;
 
             if let Some(r) = self.pcr_restamper.as_mut() {
-                let orig_pcr = r.extract_pcr_safe(&data);
+                // let orig_pcr = r.extract_pcr_safe(&data);
                 if let Some(new_pcr) = r.process_packet(&mut data) {
-                    restamp_result = Some((orig_pcr, new_pcr));
+                    // if let Some(last_pcr) = self.timers.insert_pcr {
+                    //     let d = pcr_signed_delta(new_pcr, last_pcr);
+                    //     if d > (PERIOD_PCR_MS * 27_000) as i64 {
+                    //         self.helper.log_warn(&format!("PCR period too large: {}", d / 27_000))
+                    //     }
+                    // }
+                    self.timers.insert_pcr = Some(new_pcr);
+                    // restamp_result = Some((orig_pcr, new_pcr));
                 }
             }
 
-            if let Some((orig_pcr, new_pcr)) = restamp_result {
-                if let Some(orig_pcr) = orig_pcr {
-                    self.pcr_drift(orig_pcr, new_pcr);
-                }
-            }
+            // if let Some((orig_pcr, new_pcr)) = restamp_result {
+            //     if let Some(orig_pcr) = orig_pcr {
+            //         self.pcr_drift(orig_pcr, new_pcr);
+            //     }
+            // }
+        }
+
+        if packet::pkt_has_payload(&data) {
+            self.last_payload_cc.insert(pkt.pid, data[3] & 0x0F);
         }
 
         data
     }
 
     fn resync(&mut self, dts: u64) {
+        self.timers.insert_pcr = None;
+        self.timers.insert_pat = None;
+        self.timers.insert_pmt = None;
+        self.timers.insert_sdt = None;
         if let Some(r) = self.pcr_restamper.as_mut() {
             let dts = dts.wrapping_sub(DTS_PCR_DIFF_MS * 90) & DTS_MASK;
             r.resync(dts);
         }
+        self.helper.log(&format!("Resync to dts {:?}", dts));
     }
 
-    fn get_a_or_v_ready(&mut self) -> Option<TsPacket> {
-        match (self.out_buff_a.front(), self.out_buff_v.front()) {
-            (Some(a), Some(v)) if dts_after(a.dts, v.dts) && (self.ready_send(v.dts) || v.discontinuity) => {
-                self.out_buff_v.pop_front()
+    fn get_packet_ready(&mut self) -> Option<TsPacket> {
+        let mut last_pid = None;
+        let mut last_dts = None;
+
+        self.out_buffers.iter().for_each(|(&pid, buffer)|
+            if let Some(packet) = buffer.front() &&
+                (self.ready_send(packet.dts) || packet.discontinuity) &&
+                last_dts.is_none_or(|dts| dts_after(dts, packet.dts))
+            {
+                last_pid = Some(pid);
+                last_dts = Some(packet.dts);
             }
-            (Some(a), Some(_)) if self.ready_send(a.dts) || a.discontinuity => {
-                self.out_buff_a.pop_front()
-            }
-            (Some(a), None) if self.ready_send(a.dts) || a.discontinuity => self.out_buff_a.pop_front(),
-            (None, Some(v)) if self.ready_send(v.dts) || v.discontinuity => self.out_buff_v.pop_front(),
-            _ => None,
+        );
+
+        if let Some(pid) = last_pid {
+            self.out_buffers.get_mut(&pid)?.pop_front()
+        } else {
+            None
         }
     }
 
-    fn get_a_or_v_drain(&mut self) -> Option<TsPacket> {
-        match (self.out_buff_a.front(), self.out_buff_v.front()) {
-            (Some(a), Some(v)) if dts_after(a.dts, v.dts) && self.drain_send(v.dts) => {
-                self.out_buff_v.pop_front()
+    fn get_packet_drain(&mut self) -> Option<TsPacket> {
+        let mut last_pid = None;
+        let mut last_dts = None;
+
+        self.out_buffers.iter().for_each(|(&pid, buffer)|
+            if let Some(packet) = buffer.front() &&
+                self.drain_send(packet.dts) &&
+                last_dts.is_none_or(|dts| dts_after(dts, packet.dts))
+            {
+                last_pid = Some(pid);
+                last_dts = Some(packet.dts);
             }
-            (Some(a), Some(v)) if self.drain_send(a.dts) => {
-                self.out_buff_a.pop_front()
-            }
-            (Some(a), None) if self.drain_send(a.dts) => self.out_buff_a.pop_front(),
-            (None, Some(v)) if self.drain_send(v.dts) => self.out_buff_v.pop_front(),
-            _ => None,
+        );
+
+        if let Some(pid) = last_pid {
+            self.out_buffers.get_mut(&pid)?.pop_front()
+        } else {
+            None
         }
     }
 
-    fn get_a_or_v(&mut self) -> Option<TsPacket> {
-        match (self.out_buff_a.front(), self.out_buff_v.front()) {
-            (Some(a), Some(v)) => {
-                if dts_after(a.dts, v.dts) {
-                    self.out_buff_v.pop_front()
-                } else {
-                    self.out_buff_a.pop_front()
-                }
-            }
-            (Some(_), None) => self.out_buff_a.pop_front(),
-            (None, Some(_)) => self.out_buff_v.pop_front(),
-            (None, None) => None,
-        }
-    }
+    fn get_packet(&mut self) -> Option<TsPacket> {
+        let mut last_pid = None;
+        let mut last_dts = None;
 
-    fn get_v(&mut self) -> Option<TsPacket> {
-        match self.out_buff_v.front() {
-            Some(_) => self.out_buff_v.pop_front(),
-            None => None,
+        self.out_buffers.iter().for_each(|(&pid, buffer)|
+            if let Some(packet) = buffer.front() &&
+                last_dts.is_none_or(|dts| dts_after(dts, packet.dts))
+            {
+                last_pid = Some(pid);
+                last_dts = Some(packet.dts);
+            }
+        );
+
+        if let Some(pid) = last_pid {
+            self.out_buffers.get_mut(&pid)?.pop_front()
+        } else {
+            None
         }
     }
 

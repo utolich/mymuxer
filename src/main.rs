@@ -33,6 +33,7 @@ mod epg;
 mod misc;
 #[cfg(unix)]
 mod http_router;
+mod rtmp_client;
 
 #[tokio::main]
 async fn main() {

@@ -10,6 +10,28 @@
 
 ### Removed
 
+## [0.3.1]
+
+### Added
+
+- Added support for RTMP input stream 
+- Inserting PCR packets after a fixed period for cbr  
+- Stream stop task handler
+
+### Changed
+
+- Output buffers for each pid, unlike video and audio buffers
+- Using fix capacity channel for hls segment in hls_client.
+
+### Fixed
+
+- Fixed loss of psi packets after pcr resync
+- Fixed count of sent bytes for proxy mode 
+- Fixed EsParser15
+- Fixed timeout for input stream
+
+### Removed
+
 ## [0.2.1]
 
 ### Added

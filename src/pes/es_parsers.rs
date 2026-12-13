@@ -147,11 +147,11 @@ impl EsParser for EsParser15 {
         };
         let mut es = Es15::new();
         es.id = Some(((header >> 19) & 0x1) as u8);
-        es.profile = Some(((header >> 16) & 0x3) as u8);
-        es.sampling_frequency = Some(((header >> 12) & 0xF) as u8);
-        es.channel_configuration = Some(((header >> 9) & 0x7) as u8);
-        es.copyright = Some(((header >> 8) & 0x1) as u8);
-        es.original = Some(((header >> 7) & 0x1) as u8);
+        es.profile = Some(((header >> 14) & 0x3) as u8);
+        es.sampling_frequency = Some(((header >> 10) & 0xF) as u8);
+        es.channel_configuration = Some(((header >> 6) & 0x7) as u8);
+        es.original = Some(((header >> 5) & 0x1) as u8);
+        es.copyright = Some(((header >> 3) & 0x1) as u8);
         Some(Es::Es15(es))
     }
 }

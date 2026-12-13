@@ -31,25 +31,26 @@ mod output_udp;
 mod output_unix;
 #[cfg(unix)]
 mod input_unix;
+pub mod input_rtmp;
 
 const BROADCAST_CAPACITY: usize = 256;
 const BROADCAST_CHUNK_SIZE: usize = 64 * crate::packet::TS_PACKET_SIZE;
 
 const DIRTY_TIMEOUT_SEC: u64 = 30;
 
-pub fn send_broadcast_chunks(tx: &broadcast::Sender<Bytes>, chunk: Bytes) -> usize {
+pub fn send_broadcast_chunks(tx: &broadcast::Sender<Bytes>, chunk: Bytes) -> Result<usize> {
     let len = chunk.len();
 
     if len <= BROADCAST_CHUNK_SIZE {
         let _ = tx.send(chunk);
-        return len;
+        return Ok(len);
     }
 
     for data in chunk.chunks(BROADCAST_CHUNK_SIZE) {
         let _ = tx.send(Bytes::copy_from_slice(data));
     }
 
-    len
+    Ok(len)
 }
 
 pub struct InputTask {
@@ -167,23 +168,26 @@ impl Worker {
             match remote.task_type.as_str() {
                 "http" => input_http::remote(rtx, remote, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("input_http: {:?}", e)),
                 "udp" => input_udp::remote(rtx, remote, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("input_udp: {:?}", e)),
                 "rtp" => input_rtp::remote(rtx, remote, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("input_rtp: {:?}", e)),
                 "hls" => input_hls::remote(rtx, remote, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("input_hls: {:?}", e)),
                 "ffmpeg" => input_ffmpeg::remote(rtx, remote, cancel_child, helper_clone, stats_clone)
                         .await
-                        .unwrap(),
+                    .unwrap_or_else(|e| error!("input_ffmpeg: {:?}", e)),
                 #[cfg(unix)]
                 "unix" => input_unix::remote(rtx, remote, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("input_unix: {:?}", e)),
+                "rtmp" => input_rtmp::remote(rtx, remote, cancel_child, helper_clone, stats_clone)
+                    .await
+                    .unwrap_or_else(|e| error!("input_rtmp: {:?}", e)),
                 _ => {}
             }
         });
@@ -205,17 +209,17 @@ impl Worker {
             match output.task_type.as_str() {
                 "http" => output_http::output(rtx, output, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("output_http: {:?}", e)),
                 "udp" => output_udp::output(rtx, output, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("output_udp: {:?}", e)),
                 "rtp" => output_rtp::output(rtx, output, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("output_rtp: {:?}", e)),
                 #[cfg(unix)]
                 "unix" => output_unix::output(rtx, output, cancel_child, helper_clone, stats_clone)
                     .await
-                    .unwrap(),
+                    .unwrap_or_else(|e| error!("output_unix: {:?}", e)),
                 _ => {}
             }
         });

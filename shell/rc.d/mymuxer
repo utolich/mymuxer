@@ -16,7 +16,10 @@ load_rc_config $name
 : ${mymuxer_dir:="/usr/local/mymuxer"}
 
 pidfile="/var/run/${name}.pid"
-mymuxer_pidfile="${mymuxer_dir}/pid/${name}.pid"
+mymuxer_pidfile_dir="${mymuxer_dir}/pid"
+mymuxer_pidfile="${mymuxer_pidfile_dir}/${name}.pid"
+
+[ -d "${mymuxer_pidfile_dir}" ] || mkdir "${mymuxer_pidfile_dir}"
 
 command="/usr/sbin/daemon"
 command_args="-f -r -P ${pidfile} -p ${mymuxer_pidfile} -u ${mymuxer_user} -o /var/log/${name}.log ${mymuxer_dir}/${name}"

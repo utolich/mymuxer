@@ -9,7 +9,6 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use tracing::error;
 
 const CONNECTIONS_REPEAT: usize = 3;
 
@@ -81,8 +80,9 @@ async fn proxy(
                             let s = Arc::clone(&sock);
                             let stop = stop.clone();
                             async move {
+                                let bytes = pkt.len();
                                 match s.send(&pkt).await {
-                                    Ok(i) => Ok(i),
+                                    Ok(_) => Ok(bytes),
                                     Err(e) => {
                                         stop.cancel();
                                         Err(e.into())

@@ -8,10 +8,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
 const READ_CHUNK_SIZE: usize = 7 * 188;
+const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn remote(
     tx: broadcast::Sender<Bytes>,
@@ -45,7 +46,8 @@ pub async fn remote(
         let mut reader = BufReader::new(stderr).lines();
 
         let mut last_chunk_at = Instant::now();
-        let input_timeout = Duration::from_secs(5);
+        let input_timeout = sleep(INPUT_TIMEOUT);
+        tokio::pin!(input_timeout);
         let mut buffer = [0u8; READ_CHUNK_SIZE];
         loop {
             tokio::select! {
@@ -56,35 +58,36 @@ pub async fn remote(
 
                     break 'send;
                 },
-                res = timeout(input_timeout, stdout.read(&mut buffer)) => {
+                res = stdout.read(&mut buffer) => {
                     match res {
-                        Ok(Ok(0)) => {
+                        Ok(0) => {
                             dirty = true;
                             helper.mark_dirty("Input ffmpeg stdout closed");
                             break;
                         },
-                        Ok(Ok(n)) => {
+                        Ok(n) => {
+                            last_chunk_at = Instant::now();
+                            input_timeout.as_mut().reset(last_chunk_at + INPUT_TIMEOUT);
                             sent_bytes += n;
                             let _ = tx.send(Bytes::copy_from_slice(&buffer[..n]));
-                            last_chunk_at = Instant::now();
                             if dirty {
                                 dirty = false;
                                 helper.cmd_unmark_dirty_now()
                             }
                         },
-                        Ok(Err(e)) => {
+                        Err(e) => {
                             let msg = format!("Failed to fetch remote data {:?}", e);
                             dirty = true;
                             helper.mark_dirty(&msg);
                             break;
                         },
-                        Err(_) => {
-                            dirty = true;
-                            let idle_ms = Instant::now().duration_since(last_chunk_at).as_millis();
-                            helper.mark_dirty(&format!("Input timeout: no data for {} ms, reconnecting", idle_ms));
-                            break;
-                        }
                     };
+                },
+                _ = &mut input_timeout => {
+                    dirty = true;
+                    let idle_ms = Instant::now().duration_since(last_chunk_at).as_millis();
+                    helper.mark_dirty(&format!("Input timeout: no data for {} ms, reconnecting", idle_ms));
+                    break;
                 },
                 res = reader.next_line() => {
                     match res {

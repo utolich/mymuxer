@@ -195,15 +195,23 @@ impl Supervisor {
         let mut buffers_size = 0;
         for (p, task) in worker.outputs.iter() {
             let stats: Arc<OutputStats> = Arc::clone(&task.stats);
+
+            let mut buffers_max_size = HashMap::new();
+            buffers_size += stats.max_in_buffer_size.load(Ordering::Relaxed);
+            if let Ok(mut guard) = stats.buffers_stats.read() {
+                guard
+                    .iter()
+                    .for_each(|(&pid, buff_stats)| {
+                        buffers_size += buff_stats.max_buffer_size.load(Ordering::Relaxed);
+                        buffers_max_size.insert(format!("{:#x}", pid), buff_stats.max_buffer_size.load(Ordering::Relaxed));
+                    })
+            }
+
             let output_stats = json!({
                 "output_id": p,
                 "max_in_buffer_size": stats.max_in_buffer_size,
-                "max_out_a_buffer_size": stats.a_buffer_stats.max_buffer_size,
-                "max_out_v_buffer_size": stats.v_buffer_stats.max_buffer_size,
+                "max_out_buffers_size": buffers_max_size,
             });
-            buffers_size += stats.max_in_buffer_size.load(Ordering::Relaxed) +
-                stats.a_buffer_stats.max_buffer_size.load(Ordering::Relaxed) +
-                stats.v_buffer_stats.max_buffer_size.load(Ordering::Relaxed);
 
             outputs.insert(output_stats);
         }
@@ -405,17 +413,15 @@ impl Supervisor {
     //
     //     Ok(())
     // }
-    //
-    // async fn stop_output(&self, id: &u32, output_id: &u32) -> Result<()> {
-    //     let mut worker = {
-    //         let guard = self.workers.read().await;
-    //         guard.get(id).cloned().ok_or_else(|| anyhow!("Worker {} not found", id))?
-    //     };
-    //
-    //     worker.stop_output(output_id).await?;
-    //
-    //     Ok(())
-    // }
+
+    async fn stop_output(&self, id: &u32, output_id: &u32) -> Result<()> {
+        let mut guard = self.workers.write().await;
+        let worker = guard.get_mut(id).ok_or_else(|| anyhow!("Worker {} not found", id))?;
+
+        worker.stop_output(output_id).await?;
+
+        Ok(())
+    }
 
     async fn restart_worker(&self, id: &u32) -> Result<()> {
         {
@@ -1470,38 +1476,38 @@ async fn server(supervisor: Arc<Supervisor>) -> Result<()> {
         //         }
         //     }),
         // )
-        // .route(
-        //     "/stop/{id}/task/{task_id}", get({
-        //         let supervisor = supervisor.clone();
-        //         move |Path((id, task_id)): Path<(u32, u32)>| async move {
-        //             let mut event_response = EventResponse::new(EventsType::OnStopOutput);
-        //             tokio::spawn(async move {
-        //                 match supervisor.stop_output(&id, &task_id).await {
-        //                     Ok(_) => {
-        //                         event_response
-        //                             .success(format!("s{}p{} Output stopped successfully", id, task_id));
-        //                         if let Err(e) = supervisor.event(event_response).await {
-        //                             error!("{:?}", e);
-        //                         };
-        //                     },
-        //                     Err(e) => {
-        //                         event_response
-        //                             .failed(format!("s{}p{} Failed to stop the output", id, task_id));
-        //                         if let Err(e) = supervisor.event(event_response).await {
-        //                             error!("{:?}", e);
-        //                         };
-        //
-        //                     }
-        //                 }
-        //             });
-        //             Json(ResponseJson {
-        //                 success: true,
-        //                 message: format!("Task with id {}:{} stopped", &id, &task_id),
-        //                 id
-        //             })
-        //         }
-        //     }),
-        // )
+        .route(
+            "/stop/{id}/task/{task_id}", get({
+                let supervisor = supervisor.clone();
+                move |Path((id, task_id)): Path<(u32, u32)>| async move {
+                    let mut event_response = EventResponse::new(EventsType::OnStopOutput);
+                    tokio::spawn(async move {
+                        match supervisor.stop_output(&id, &task_id).await {
+                            Ok(_) => {
+                                event_response
+                                    .success(format!("s{}p{} Output stopped successfully", id, task_id));
+                                if let Err(e) = supervisor.event(event_response).await {
+                                    error!("{:?}", e);
+                                };
+                            },
+                            Err(e) => {
+                                event_response
+                                    .failed(format!("s{}p{} Failed to stop the output", id, task_id));
+                                if let Err(e) = supervisor.event(event_response).await {
+                                    error!("{:?}", e);
+                                };
+
+                            }
+                        }
+                    });
+                    Json(ResponseJson {
+                        success: true,
+                        message: format!("Task with id s{}p{} stopped", &id, &task_id),
+                        id
+                    })
+                }
+            }),
+        )
         // .route(
         //     "/restart",
         //     get({

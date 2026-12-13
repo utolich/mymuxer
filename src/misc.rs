@@ -17,7 +17,7 @@ pub(crate) async fn wait_interval(
     }
 }
 
-pub(crate) async fn wait_and_abort(handle: JoinHandle<()>) -> anyhow::Result<bool> {
+pub(crate) async fn wait_and_abort<T>(handle: JoinHandle<T>) -> anyhow::Result<bool> {
     if handle.is_finished() {
         return Ok(false);
     }

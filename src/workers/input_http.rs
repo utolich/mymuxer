@@ -7,10 +7,11 @@ use reqwest::Client;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
 const IN_BUFFER_SIZE: usize = 64 * 1024;
+const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn remote(
     tx: broadcast::Sender<Bytes>,
@@ -59,7 +60,7 @@ pub async fn remote(
             Ok(res) => {
                 if !res.status().is_success() {
                     dirty = true;
-                helper.mark_dirty(&format!("Status: {}", res.status()));
+                    helper.mark_dirty(&format!("Status: {}", res.status()));
                     if err_count >= err_count_per_min {
                         helper.log(&format!("Error occurred {} times per 1 min", err_count));
                         err_count = 0;
@@ -69,7 +70,8 @@ pub async fn remote(
                 }
                 let mut stream = res.bytes_stream();
                 let mut last_chunk_at = Instant::now();
-                let input_timeout = Duration::from_secs(5);
+                let input_timeout = sleep(INPUT_TIMEOUT);
+                tokio::pin!(input_timeout);
                 let mut in_buff = BytesMut::with_capacity(IN_BUFFER_SIZE);
                 loop {
                     tokio::select! {
@@ -79,9 +81,11 @@ pub async fn remote(
 
                             break 'send;
                         },
-                        res = timeout(input_timeout, stream.next()) => {
+                        res = stream.next() => {
                             match res {
-                                Ok(Some(Ok(chunk))) => {
+                                Some(Ok(chunk)) => {
+                                    last_chunk_at = Instant::now();
+                                    input_timeout.as_mut().reset(last_chunk_at + INPUT_TIMEOUT);
                                     let pkt = match &biss {
                                         Some(biss) => {
                                             in_buff.extend_from_slice(&chunk);
@@ -92,8 +96,7 @@ pub async fn remote(
                                     };
 
                                     if let Some(pkt) = pkt {
-                                        sent_bytes += send_broadcast_chunks(&tx, pkt);
-                                        last_chunk_at = Instant::now();
+                                        sent_bytes += send_broadcast_chunks(&tx, pkt)?;
                                         if dirty {
                                             dirty = false;
                                             helper.cmd_unmark_dirty_now()
@@ -101,11 +104,11 @@ pub async fn remote(
                                     }
                                     err_count = 0;
                                 },
-                                Ok(Some(Err(e))) => {
+                                Some(Err(e)) => {
                                     dirty = true;
                                     helper.mark_dirty(&format!("Failed to fetch remote data: {:?}", e));
                                 },
-                                Ok(None) => {
+                                None => {
                                     dirty = true;
                                     helper.mark_dirty("Connection closed by remote");
                                     if err_count >= err_count_per_min {
@@ -115,13 +118,13 @@ pub async fn remote(
                                     err_count += 1;
                                     break;
                                 },
-                                Err(_) => {
-                                    dirty = true;
-                                    let idle_ms = Instant::now().duration_since(last_chunk_at).as_millis();
-                                    helper.mark_dirty(&format!("Input timeout: no data for {} ms, reconnecting", idle_ms));
-                                    break;
-                                }
                             };
+                        },
+                        _ = &mut input_timeout => {
+                            dirty = true;
+                            let idle_ms = Instant::now().duration_since(last_chunk_at).as_millis();
+                            helper.mark_dirty(&format!("Input timeout: no data for {} ms, reconnecting", idle_ms));
+                            break;
                         },
                         _ = timer_stats.tick() => {
                             let bitrate: u64 = (sent_bytes * 8) as u64;
